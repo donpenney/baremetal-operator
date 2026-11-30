@@ -710,6 +710,14 @@ func (p *ironicProvisioner) getInstanceUpdateOpts(ironicNode *nodes.Node, data p
 		"root_device":  devicehints.MakeHintMap(data.RootDeviceHints),
 	}, ironicNode)
 
+	var requiredConfigDrive any
+	if data.Image.IsLiveISO() && data.DataImageURL != "" {
+		requiredConfigDrive = true
+	}
+	updater.SetInstanceInfoOpts(clients.UpdateOptsData{
+		"ramdisk_configuration_required": requiredConfigDrive,
+	}, ironicNode)
+
 	if hasCustomDeploy {
 		// Custom deploy process
 		p.setCustomDeployUpdateOptsForNode(ironicNode, &data.Image, data.ImagePullSecret, updater)

@@ -52,21 +52,34 @@ func TestProvisioningWithDataImage(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		liveISO       bool
+		required      bool
+		invalid       bool
 		present       bool
 		deleting      bool
 		readError     bool
 		wantProvision bool
 		wantURL       string
 	}{
-		{name: "live ISO forwards configuration image", liveISO: true, present: true, wantProvision: true, wantURL: "https://example.com/configuration.iso"},
+		{name: "required live ISO forwards configuration image", liveISO: true, required: true, present: true, wantProvision: true, wantURL: "https://example.com/configuration.iso"},
 		{name: "live ISO without DataImage retains existing behavior", liveISO: true, wantProvision: true},
-		{name: "deleting DataImage delays deployment", liveISO: true, present: true, deleting: true},
-		{name: "DataImage read failure prevents deployment", liveISO: true, readError: true},
+		{name: "legacy live ISO with DataImage retains existing behavior", liveISO: true, present: true, wantProvision: true},
+		{name: "legacy live ISO does not read DataImage", liveISO: true, readError: true, wantProvision: true},
+		{name: "invalid requirement must not silently use legacy boot", liveISO: true, invalid: true},
+		{name: "required DataImage must exist", liveISO: true, required: true},
+		{name: "deleting DataImage delays requested deployment", liveISO: true, required: true, present: true, deleting: true},
+		{name: "required DataImage read failure prevents deployment", liveISO: true, required: true, readError: true},
 		{name: "ordinary deployment does not read DataImage", present: true, readError: true, wantProvision: true},
+		{name: "required configuration cannot use an ordinary disk image", required: true, present: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := newDefaultHost(t)
 			host.UID = "host-uid"
+			if tc.required {
+				host.Annotations = map[string]string{requiredLiveISODataImageAnnotation: "true"}
+			}
+			if tc.invalid {
+				host.Annotations = map[string]string{requiredLiveISODataImageAnnotation: "invalid"}
+			}
 			host.Spec.Image = &metal3api.Image{URL: "https://example.com/boot.iso"}
 			if tc.liveISO {
 				host.Spec.Image.DiskFormat = ptr.To("live-iso")
@@ -79,7 +92,7 @@ func TestProvisioningWithDataImage(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: host.Name, Namespace: host.Namespace, UID: "image-uid", Generation: 1},
 					Spec:       metal3api.DataImageSpec{URL: "https://example.com/configuration.iso"},
 				}
-				if tc.wantProvision && tc.liveISO {
+				if tc.wantProvision && tc.required {
 					dataImage.Finalizers = []string{metal3api.DataImageFinalizer}
 					claim := newImageClaim(host, dataImage, *host.Spec.Image)
 					require.NoError(t, writeImageClaim(host, liveISODataImageAnnotation, claim))
@@ -114,7 +127,7 @@ func TestProvisioningWithDataImage(t *testing.T) {
 			if tc.wantProvision {
 				assert.Equal(t, tc.wantURL, prov.data.DataImageURL)
 			}
-			if tc.readError && tc.liveISO {
+			if tc.readError && tc.required {
 				assert.IsType(t, actionError{}, result)
 			}
 			if tc.deleting {
@@ -127,6 +140,7 @@ func TestProvisioningWithDataImage(t *testing.T) {
 func TestLiveISOClaimAndInputChanges(t *testing.T) {
 	host := newDefaultHost(t)
 	host.UID = "host-uid"
+	host.Annotations = map[string]string{requiredLiveISODataImageAnnotation: "true"}
 	host.Spec.Image = &metal3api.Image{URL: "https://example.com/live.iso", DiskFormat: ptr.To("live-iso")}
 	image := &metal3api.DataImage{ObjectMeta: metav1.ObjectMeta{Name: host.Name, Namespace: host.Namespace, UID: "image-uid", Generation: 1}, Spec: metal3api.DataImageSpec{URL: "https://example.com/config.iso"}}
 	scheme := runtime.NewScheme()
@@ -143,6 +157,8 @@ func TestLiveISOClaimAndInputChanges(t *testing.T) {
 	claim, err := readLiveISODataImage(host)
 	require.NoError(t, err)
 	require.Equal(t, image.UID, claim.UID)
+	// Persisted ownership remains mandatory if the opt-in is removed later.
+	delete(host.Annotations, requiredLiveISODataImageAnnotation)
 	// Simulate a fresh reconcile after the host's claim was persisted.
 	host = host.DeepCopy()
 	info.host = host

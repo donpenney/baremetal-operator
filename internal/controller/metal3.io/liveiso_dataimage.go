@@ -32,6 +32,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
+// requiredLiveISODataImageAnnotation opts a host into deployment-owned configuration
+// media. Existing live ISO deployments without this request keep their legacy path.
+const requiredLiveISODataImageAnnotation = "baremetalhost.metal3.io/require-live-iso-dataimage"
+
 const liveISODataImageAnnotation = "baremetalhost.metal3.io/live-iso-dataimage"
 const deploymentDataImageOwnerAnnotation = "dataimage.metal3.io/deployment-owner"
 
@@ -48,6 +52,10 @@ type liveISODataImageClaim struct {
 	BMCAddress     string    `json:"bmcAddress"`
 	BootMACAddress string    `json:"bootMACAddress"`
 	Released       bool      `json:"released,omitempty"`
+}
+
+func requiresLiveISODataImage(host *metal3api.BareMetalHost) bool {
+	return host.Annotations[requiredLiveISODataImageAnnotation] == "true"
 }
 
 func hasLiveISODataImage(host *metal3api.BareMetalHost) bool {
@@ -103,17 +111,23 @@ func (r *BareMetalHostReconciler) liveISODataImage(ctx context.Context, info *re
 	if err != nil {
 		return "", actionError{err}
 	}
+	request, requested := info.host.Annotations[requiredLiveISODataImageAnnotation]
+	if requested && request != "true" && request != "false" {
+		return "", recordActionFailure(info, metal3api.ProvisioningError, "live ISO DataImage requirement must be true or false")
+	}
+	required := requiresLiveISODataImage(info.host)
+	if !required && reference == nil {
+		// Do not even read DataImage for an ordinary/legacy deployment.
+		return "", nil
+	}
 	if !image.IsLiveISO() {
 		if reference != nil {
 			return "", recordActionFailure(info, metal3api.ProvisioningError, "live ISO deployment must be torn down before changing its image")
 		}
-		return "", nil
+		return "", recordActionFailure(info, metal3api.ProvisioningError, "required configuration media needs a live ISO deployment")
 	}
 	dataImage := &metal3api.DataImage{}
 	if err := r.Get(ctx, info.request.NamespacedName, dataImage); err != nil {
-		if k8serrors.IsNotFound(err) && reference == nil {
-			return "", nil
-		}
 		return "", actionError{fmt.Errorf("could not load required live ISO DataImage: %w", err)}
 	}
 	if !dataImage.DeletionTimestamp.IsZero() {

@@ -1905,3 +1905,47 @@ func TestBuildCleanStepsForUpdateFirmware(t *testing.T) {
 		})
 	}
 }
+
+func TestRequiredConfigDriveIsExplicitAndClearedOnReprovision(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		liveISO  bool
+		source   string
+		previous bool
+		wantOp   nodes.UpdateOp
+	}{
+		{name: "ordinary live ISO does not opt in", liveISO: true},
+		{name: "configuration opts in", liveISO: true, source: "https://example.com/config.iso", wantOp: nodes.AddOp},
+		{name: "ordinary live ISO clears old requirement", liveISO: true, previous: true, wantOp: nodes.RemoveOp},
+		{name: "disk installation clears old requirement", previous: true, wantOp: nodes.RemoveOp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := makeHostLiveIso()
+			prov, err := newProvisionerWithSettings(host, bmc.Credentials{}, func(string, string) {}, "https://ironic.test", clients.AuthConfig{Type: clients.NoAuth})
+			require.NoError(t, err)
+			node := &nodes.Node{InstanceInfo: map[string]any{}}
+			if tc.previous {
+				node.InstanceInfo["ramdisk_configuration_required"] = true
+			}
+			image := *host.Spec.Image
+			if !tc.liveISO {
+				image = metal3api.Image{URL: "https://example.com/disk.img"}
+			}
+			patches := prov.getInstanceUpdateOpts(node, provisioner.ProvisionData{Image: image, DataImageURL: tc.source}).Updates
+			found := false
+			for _, raw := range patches {
+				update, ok := raw.(nodes.UpdateOperation)
+				require.True(t, ok)
+				if update.Path != "/instance_info/ramdisk_configuration_required" {
+					continue
+				}
+				found = true
+				require.Equal(t, tc.wantOp, update.Op)
+				if update.Op != nodes.RemoveOp {
+					require.Equal(t, true, update.Value)
+				}
+			}
+			require.Equal(t, tc.wantOp != "", found)
+		})
+	}
+}
