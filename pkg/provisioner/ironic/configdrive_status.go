@@ -57,6 +57,32 @@ func (p *ironicProvisioner) GetConfigDriveStatus(ctx context.Context, sourceURL 
 	if !ok || publishedHash == "" {
 		return false, nil
 	}
+	var identity *provisioner.LiveISOMedia
+	if durableMediaRequested(node) {
+		if node.InstanceInfo[mediaIdentityKey] == nil {
+			if nodes.ProvisionState(node.ProvisionState) == nodes.Active {
+				return false, fmt.Errorf("active live ISO media has no durable acknowledgement")
+			}
+			return false, nil
+		}
+		var err error
+		identity, err = decodeMedia(node.InstanceInfo[mediaIdentityKey])
+		if err != nil {
+			return false, err
+		}
+		mediaID, _ := node.InstanceInfo["ramdisk_media_id"].(string)
+		bootURL, _ := node.InstanceInfo["boot_iso"].(string)
+		if err := identity.Validate(node.UUID, mediaID, bootURL, sourceURL); err != nil {
+			return false, err
+		}
+		recorded, err := decodeMedia(media["identity"])
+		if err != nil {
+			return false, err
+		}
+		if *recorded != *identity || identity.ConfigurationMediaSHA256 != publishedHash {
+			return false, fmt.Errorf("live ISO publication record does not match durable ownership")
+		}
+	}
 	result := nodes.GetVirtualMedia(ctx, p.client, p.nodeID)
 	if result.Err != nil {
 		return false, result.Err
@@ -65,13 +91,18 @@ func (p *ironicProvisioner) GetConfigDriveStatus(ctx context.Context, sourceURL 
 	if err := result.ExtractInto(&devices); err != nil {
 		return false, err
 	}
+	foundBoot, foundConfiguration := false, false
 	for _, device := range devices {
-		if device.Inserted {
-			imageHash := sha256.Sum256([]byte(device.Image))
-			if hex.EncodeToString(imageHash[:]) == publishedHash {
-				return true, nil
-			}
+		if !device.Inserted {
+			continue
+		}
+		imageHash := provisioner.MediaURLSHA256(device.Image)
+		if imageHash == publishedHash {
+			foundConfiguration = true
+		}
+		if identity != nil && imageHash == identity.BootMediaSHA256 {
+			foundBoot = true
 		}
 	}
-	return false, nil
+	return foundConfiguration && (identity == nil || foundBoot), nil
 }

@@ -196,6 +196,10 @@ func (p *ironicProvisioner) Register(ctx context.Context, data provisioner.Manag
 		}
 	}
 
+	if err := p.restoreLiveISOInfo(updater, ironicNode, data); err != nil {
+		result, err = transientError(err)
+		return result, provID, err
+	}
 	ironicNode, success, result, err := p.tryUpdateNode(ctx, ironicNode, updater)
 	if !success {
 		return result, provID, err
@@ -279,6 +283,14 @@ func (p *ironicProvisioner) enrollNode(ctx context.Context, data provisioner.Man
 		},
 	}
 
+	if data.LiveISO != nil {
+		// Keep the publication namespace stable across an ephemeral DB reset.
+		if p.nodeID == "" {
+			return nil, false, fmt.Errorf("live ISO recovery has no original provisioner ID")
+		}
+		nodeCreateOpts.UUID = p.nodeID
+		nodeCreateOpts.DeployInterface = "ramdisk"
+	}
 	ironicNode, err = nodes.Create(ctx, p.client, nodeCreateOpts).Extract()
 	if err == nil {
 		p.publisher("Registered", "Registered new host")

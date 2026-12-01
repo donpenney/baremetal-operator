@@ -52,6 +52,7 @@ type liveISODataImageClaim struct {
 	BMCAddress     string    `json:"bmcAddress"`
 	BootMACAddress string    `json:"bootMACAddress"`
 	Released       bool      `json:"released,omitempty"`
+	MediaProtocol  int       `json:"mediaProtocol,omitempty"`
 }
 
 func requiresLiveISODataImage(host *metal3api.BareMetalHost) bool {
@@ -72,7 +73,7 @@ func readImageClaim(object client.Object, key string) (*liveISODataImageClaim, e
 	if err := json.Unmarshal([]byte(raw), &claim); err != nil {
 		return nil, fmt.Errorf("invalid live ISO media ownership annotation: %w", err)
 	}
-	if claim.Version != 1 || claim.UID == "" || claim.HostUID == "" || claim.Generation < 1 || claim.URL == "" || claim.BootURL == "" {
+	if (claim.MediaProtocol != 0 && claim.MediaProtocol != 1) || claim.Version != 1 || claim.UID == "" || claim.HostUID == "" || claim.Generation < 1 || claim.URL == "" || claim.BootURL == "" {
 		return nil, fmt.Errorf("incomplete or unsupported live ISO media ownership annotation")
 	}
 	return &claim, nil
@@ -101,7 +102,7 @@ func writeImageClaim(object client.Object, key string, claim *liveISODataImageCl
 	return nil
 }
 func newImageClaim(host *metal3api.BareMetalHost, image *metal3api.DataImage, boot metal3api.Image) *liveISODataImageClaim {
-	return &liveISODataImageClaim{Version: 1, HostUID: host.UID, UID: image.UID, Generation: image.Generation, URL: image.Spec.URL, BootURL: boot.URL, BMCAddress: host.Spec.BMC.Address, BootMACAddress: host.Spec.BootMACAddress}
+	return &liveISODataImageClaim{Version: 1, MediaProtocol: 1, HostUID: host.UID, UID: image.UID, Generation: image.Generation, URL: image.Spec.URL, BootURL: boot.URL, BMCAddress: host.Spec.BMC.Address, BootMACAddress: host.Spec.BootMACAddress}
 }
 
 // Claim input durably before making a provisioner request. A retry cannot
@@ -330,6 +331,7 @@ func (r *BareMetalHostReconciler) clearLiveISODataImage(ctx context.Context, inf
 		return nil
 	}
 	delete(info.host.Annotations, liveISODataImageAnnotation)
+	delete(info.host.Annotations, liveISOMediaAnnotation)
 	if err := r.Update(ctx, info.host); err != nil {
 		return actionError{err}
 	}

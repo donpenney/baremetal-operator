@@ -711,11 +711,20 @@ func (p *ironicProvisioner) getInstanceUpdateOpts(ironicNode *nodes.Node, data p
 	}, ironicNode)
 
 	var requiredConfigDrive any
+	var mediaVersion, mediaID, mediaIdentity, sourceHash, cleanupMode any
+	if data.Image.IsLiveISO() && data.DataImageURL != "" && data.MediaID != "" {
+		mediaVersion, mediaID, cleanupMode = float64(1), data.MediaID, false
+		mediaIdentity = mediaMap(data.Media)
+		sourceHash = provisioner.MediaURLSHA256(data.DataImageURL)
+	}
 	if data.Image.IsLiveISO() && data.DataImageURL != "" {
 		requiredConfigDrive = true
 	}
 	updater.SetInstanceInfoOpts(clients.UpdateOptsData{
 		"ramdisk_configuration_required": requiredConfigDrive,
+		mediaOwnershipVersion:            mediaVersion, "ramdisk_media_id": mediaID,
+		mediaIdentityKey: mediaIdentity, "ramdisk_configuration_source_sha256": sourceHash,
+		"ramdisk_media_cleanup": cleanupMode,
 	}, ironicNode)
 
 	if hasCustomDeploy {
@@ -872,7 +881,7 @@ func (p *ironicProvisioner) Adopt(ctx context.Context, data provisioner.AdoptDat
 		return transientError(fmt.Errorf("invalid state for adopt: %s",
 			ironicNode.ProvisionState))
 	case nodes.Manageable:
-		if data.State == metal3api.StateDeprovisioning {
+		if data.State == metal3api.StateDeprovisioning && !durableMediaRequested(ironicNode) {
 			// During deprovisioning we may get here because of either a fresh
 			// registration or a failure during cleaning. Either way, the
 			// Deprovision() function will change move the state to Available,
@@ -1304,9 +1313,17 @@ func (p *ironicProvisioner) Provision(ctx context.Context, data provisioner.Prov
 			},
 		)
 
-	case nodes.Manageable:
-		return p.changeNodeProvisionState(ctx, ironicNode,
-			nodes.ProvisionStateOpts{Target: nodes.TargetProvide})
+	case nodes.Manageable, nodes.AdoptFail:
+		if data.Media != nil {
+			return p.Adopt(ctx, provisioner.AdoptData{}, true)
+		}
+		if nodes.ProvisionState(ironicNode.ProvisionState) == nodes.AdoptFail {
+			// Preserve the existing polling behavior for unrelated deploys.
+			return operationContinuing(longRetryDelay)
+		}
+		return p.changeNodeProvisionState(ctx, ironicNode, nodes.ProvisionStateOpts{Target: nodes.TargetProvide})
+	case nodes.DeployHold:
+		return p.acknowledgeLiveISOMedia(ctx, ironicNode, data)
 
 	case nodes.CleanFail:
 		if ironicNode.Maintenance {
@@ -1318,6 +1335,9 @@ func (p *ironicProvisioner) Provision(ctx context.Context, data provisioner.Prov
 		)
 
 	case nodes.Available:
+		if data.Media != nil {
+			return p.changeNodeProvisionState(ctx, ironicNode, nodes.ProvisionStateOpts{Target: nodes.TargetManage})
+		}
 		var provResult provisioner.Result
 		var configDrive any
 
@@ -1342,6 +1362,9 @@ func (p *ironicProvisioner) Provision(ctx context.Context, data provisioner.Prov
 		)
 
 	case nodes.Active:
+		if data.MediaID != "" && data.Media == nil {
+			return operationFailed("live ISO deployment booted without durable publication acknowledgement")
+		}
 		if data.Image.IsLiveISO() && data.DataImageURL != "" {
 			attached, err := p.GetConfigDriveStatus(ctx, data.DataImageURL)
 			if err != nil {
@@ -1358,6 +1381,9 @@ func (p *ironicProvisioner) Provision(ctx context.Context, data provisioner.Prov
 		return operationComplete()
 
 	case nodes.DeployWait:
+		if data.Media != nil && ironicNode.DeployStep["step"] == "hold" {
+			return p.acknowledgeLiveISOMedia(ctx, ironicNode, data)
+		}
 		if forceReboot {
 			p.log.Info("aborting provisioning to force reboot of preprovisioning image")
 			_, result, err = p.tryChangeNodeProvisionState(ctx, ironicNode,
@@ -1488,6 +1514,15 @@ func (p *ironicProvisioner) Deprovision(ctx context.Context, restartOnFailure bo
 		)
 
 	case nodes.Available:
+		if durableMediaRequested(ironicNode) {
+			released, releaseErr := p.mediaReleased(ctx, ironicNode)
+			if releaseErr != nil {
+				return transientError(releaseErr)
+			}
+			if !released {
+				return p.changeNodeProvisionState(ctx, ironicNode, nodes.ProvisionStateOpts{Target: nodes.TargetManage})
+			}
+		}
 		p.publisher("DeprovisioningComplete", "Image deprovisioning completed")
 		return operationComplete()
 
@@ -1510,6 +1545,12 @@ func (p *ironicProvisioner) Deprovision(ctx context.Context, restartOnFailure bo
 		// Deploying cannot be stopped, wait for DeployWait or Active
 		return operationContinuing(longRetryDelay)
 
+	case nodes.DeployHold:
+		if !durableMediaRequested(ironicNode) {
+			return transientError(fmt.Errorf("unhandled ironic state %s", ironicNode.ProvisionState))
+		}
+		// Abort runs teardown without resuming the pending boot step.
+		return p.changeNodeProvisionState(ctx, ironicNode, nodes.ProvisionStateOpts{Target: nodes.TargetAbort})
 	case nodes.Active, nodes.DeployFail, nodes.DeployWait:
 		// Before starting deprovisioning, ensure Ironic's automated_clean matches the BMH spec.
 		// This prevents the PPI deletion race where the spec is changed right before deletion

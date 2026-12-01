@@ -273,7 +273,9 @@ func (m *IronicMock) CreateNodes(callback NodeCreateCallback) *IronicMock {
 		// The UUID value doesn't actually have to be a UUID, so we
 		// just make a new string based on the count of nodes already
 		// created.
-		node.UUID = fmt.Sprintf("node-%d", m.CreatedNodes)
+		if node.UUID == "" {
+			node.UUID = fmt.Sprintf("node-%d", m.CreatedNodes)
+		}
 		m.t.Logf("%s: uuid %s", m.name, node.UUID)
 		m.CreatedNodes++
 

@@ -953,9 +953,15 @@ func (r *BareMetalHostReconciler) registerHost(ctx context.Context, prov provisi
 
 	openShiftNoAgentPowerOff := info.host.Annotations["baremetal.openshift.io/disable-agent-power-off"] == "true"
 
+	liveRecovery, recoveryErr := liveISORecovery(info.host)
+	if recoveryErr != nil {
+		return actionError{recoveryErr}
+	}
+
 	provResult, provID, err := prov.Register(
 		ctx,
 		provisioner.ManagementAccessData{
+			LiveISO:                    liveRecovery,
 			BootMode:                   info.host.Status.Provisioning.BootMode,
 			AutomatedCleaningMode:      info.host.Spec.AutomatedCleaningMode,
 			State:                      info.host.Status.Provisioning.State,
@@ -1438,7 +1444,17 @@ func (r *BareMetalHostReconciler) actionProvisioning(ctx context.Context, prov p
 		}
 	}
 
+	recovery, recoveryErr := liveISORecovery(info.host)
+	if recoveryErr != nil {
+		return actionError{recoveryErr}
+	}
+	var media *provisioner.LiveISOMedia
+	var mediaID string
+	if recovery != nil && recovery.Protocol == 1 {
+		media, mediaID = recovery.Media, recovery.MediaID
+	}
 	provResult, err := prov.Provision(ctx, provisioner.ProvisionData{
+		Media: media, MediaID: mediaID,
 		Image:           image,
 		DataImageURL:    dataImageURL,
 		CustomDeploy:    info.host.Spec.CustomDeploy.DeepCopy(),
@@ -1455,6 +1471,19 @@ func (r *BareMetalHostReconciler) actionProvisioning(ctx context.Context, prov p
 	if provResult.ErrorMessage != "" {
 		info.log.V(VerbosityLevelDebug).Info("handling provisioning error in controller")
 		return recordActionFailure(info, metal3api.ProvisioningError, provResult.ErrorMessage)
+	}
+
+	if provResult.Media != nil {
+		changed, mediaErr := writeLiveISOMedia(info.host, provResult.Media)
+		if mediaErr != nil {
+			return actionError{mediaErr}
+		}
+		if changed {
+			if err := r.Update(ctx, info.host); err != nil {
+				return actionError{err}
+			}
+			return actionContinue{}
+		}
 	}
 
 	if clearRebootAnnotations(info.host) {
@@ -2049,6 +2078,10 @@ func (r *BareMetalHostReconciler) detachDataImage(ctx context.Context, prov prov
 // the provisioning details. Then we monitor its power status.
 func (r *BareMetalHostReconciler) actionManageSteadyState(ctx context.Context, prov provisioner.Provisioner, info *reconcileInfo) actionResult {
 	info.log.V(VerbosityLevelTrace).Info("actionManageSteadyState started")
+	if hasLiveISODataImage(info.host) && !info.host.Spec.Online {
+		// Recovery failure must not prevent shutdown of an owned deployment.
+		return r.manageHostPower(ctx, prov, info)
+	}
 	provResult, err := prov.Adopt(
 		ctx,
 		provisioner.AdoptData{State: info.host.Status.Provisioning.State},

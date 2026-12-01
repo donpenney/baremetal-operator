@@ -85,6 +85,7 @@ type PreprovisioningImage struct {
 }
 
 type ManagementAccessData struct {
+	LiveISO *LiveISORecovery
 	// NOTE(dtantsur): this is an OpenShift-only extension. Remove it with
 	// a graceful period once we have real NC-SI support and don't need to
 	// work around it with fakefish.
@@ -149,6 +150,8 @@ type ProvisionData struct {
 	// DataImageURL identifies an existing configuration ISO to attach before
 	// powering on a live-ISO deployment.
 	DataImageURL string
+	MediaID      string
+	Media        *LiveISOMedia
 }
 
 type HTTPHeaders []map[string]string
@@ -270,6 +273,8 @@ const (
 
 // Result holds the response from a call in the Provisioner API.
 type Result struct {
+	// Media must be persisted by the controller before the held deployment resumes.
+	Media *LiveISOMedia
 	// Dirty indicates whether the host object needs to be saved.
 	Dirty bool
 	// RequeueAfter indicates how long to wait before making the same
