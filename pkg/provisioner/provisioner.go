@@ -57,6 +57,13 @@ type Factory interface {
 	NewProvisioner(ctx context.Context, hostData HostData, publish EventPublisher) (Provisioner, error)
 }
 
+// ConfigDriveProvisioner supports live ISO deployment with DataImageURL and
+// observation of that exact configuration. Optional so existing provisioner
+// plugins remain compatible and unsupported requests can fail before boot.
+type ConfigDriveProvisioner interface {
+	GetConfigDriveStatus(ctx context.Context, sourceURL string) (bool, error)
+}
+
 // HostConfigData retrieves host configuration data.
 type HostConfigData interface {
 	// UserData is the interface for a function to retrieve user
@@ -78,6 +85,7 @@ type PreprovisioningImage struct {
 }
 
 type ManagementAccessData struct {
+	LiveISO *LiveISORecovery
 	// NOTE(dtantsur): this is an OpenShift-only extension. Remove it with
 	// a graceful period once we have real NC-SI support and don't need to
 	// work around it with fakefish.
@@ -139,6 +147,11 @@ type ProvisionData struct {
 	RootDeviceHints *metal3api.RootDeviceHints
 	CustomDeploy    *metal3api.CustomDeploy
 	ImagePullSecret string
+	// DataImageURL identifies an existing configuration ISO to attach before
+	// powering on a live-ISO deployment.
+	DataImageURL string
+	MediaID      string
+	Media        *LiveISOMedia
 }
 
 type HTTPHeaders []map[string]string
@@ -260,6 +273,8 @@ const (
 
 // Result holds the response from a call in the Provisioner API.
 type Result struct {
+	// Media must be persisted by the controller before the held deployment resumes.
+	Media *LiveISOMedia
 	// Dirty indicates whether the host object needs to be saved.
 	Dirty bool
 	// RequeueAfter indicates how long to wait before making the same

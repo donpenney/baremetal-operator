@@ -188,6 +188,10 @@ func (r *BareMetalHostReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{Requeue: true}, nil
 	}
 
+	if _, ownershipErr := readLiveISODataImage(host); ownershipErr != nil {
+		return ctrl.Result{}, ownershipErr
+	}
+
 	// Retrieve the BMC details from the host spec and validate host
 	// BMC details and build the credentials for talking to the
 	// management controller.
@@ -671,6 +675,10 @@ func hasCustomDeploy(host *metal3api.BareMetalHost) bool {
 // detachHost() detaches the host from the Provisioner.
 func (r *BareMetalHostReconciler) detachHost(ctx context.Context, prov provisioner.Provisioner, info *reconcileInfo, force bool) actionResult {
 	info.log.V(VerbosityLevelTrace).Info("detachHost started")
+	if hasLiveISODataImage(info.host) {
+		return recordActionFailure(info, metal3api.DetachError,
+			"live ISO deployment must be torn down before detaching its host")
+	}
 	provResult, err := prov.Detach(ctx, force)
 	if err != nil {
 		return actionError{fmt.Errorf("failed to detach: %w", err)}
@@ -945,9 +953,15 @@ func (r *BareMetalHostReconciler) registerHost(ctx context.Context, prov provisi
 
 	openShiftNoAgentPowerOff := info.host.Annotations["baremetal.openshift.io/disable-agent-power-off"] == "true"
 
+	liveRecovery, recoveryErr := liveISORecovery(info.host)
+	if recoveryErr != nil {
+		return actionError{recoveryErr}
+	}
+
 	provResult, provID, err := prov.Register(
 		ctx,
 		provisioner.ManagementAccessData{
+			LiveISO:                    liveRecovery,
 			BootMode:                   info.host.Status.Provisioning.BootMode,
 			AutomatedCleaningMode:      info.host.Spec.AutomatedCleaningMode,
 			State:                      info.host.Status.Provisioning.State,
@@ -1419,8 +1433,30 @@ func (r *BareMetalHostReconciler) actionProvisioning(ctx context.Context, prov p
 		return recordActionFailure(info, metal3api.ProvisioningError, err.Error())
 	}
 
+	dataImageURL, dataImageResult := r.liveISODataImage(ctx, info, image)
+	if dataImageResult != nil {
+		return dataImageResult
+	}
+	if dataImageURL != "" {
+		if _, supported := prov.(provisioner.ConfigDriveProvisioner); !supported {
+			return recordActionFailure(info, metal3api.ProvisioningError,
+				"provisioner does not support live ISO configuration delivery")
+		}
+	}
+
+	recovery, recoveryErr := liveISORecovery(info.host)
+	if recoveryErr != nil {
+		return actionError{recoveryErr}
+	}
+	var media *provisioner.LiveISOMedia
+	var mediaID string
+	if recovery != nil && recovery.Protocol == 1 {
+		media, mediaID = recovery.Media, recovery.MediaID
+	}
 	provResult, err := prov.Provision(ctx, provisioner.ProvisionData{
+		Media: media, MediaID: mediaID,
 		Image:           image,
+		DataImageURL:    dataImageURL,
 		CustomDeploy:    info.host.Spec.CustomDeploy.DeepCopy(),
 		HostConfig:      hostConf,
 		BootMode:        info.host.Status.Provisioning.BootMode,
@@ -1435,6 +1471,19 @@ func (r *BareMetalHostReconciler) actionProvisioning(ctx context.Context, prov p
 	if provResult.ErrorMessage != "" {
 		info.log.V(VerbosityLevelDebug).Info("handling provisioning error in controller")
 		return recordActionFailure(info, metal3api.ProvisioningError, provResult.ErrorMessage)
+	}
+
+	if provResult.Media != nil {
+		changed, mediaErr := writeLiveISOMedia(info.host, provResult.Media)
+		if mediaErr != nil {
+			return actionError{mediaErr}
+		}
+		if changed {
+			if err := r.Update(ctx, info.host); err != nil {
+				return actionError{err}
+			}
+			return actionContinue{}
+		}
 	}
 
 	if clearRebootAnnotations(info.host) {
@@ -1526,6 +1575,9 @@ func (r *BareMetalHostReconciler) actionDeprovisioning(ctx context.Context, prov
 		if clearError(info.host) {
 			return actionUpdate{result}
 		}
+		return result
+	}
+	if result := r.releaseLiveISODataImage(ctx, info); result != nil {
 		return result
 	}
 
@@ -1824,6 +1876,11 @@ func (r *BareMetalHostReconciler) manageHostPower(ctx context.Context, prov prov
 // DataImage handler for attaching/detaching image.
 func (r *BareMetalHostReconciler) handleDataImageActions(ctx context.Context, prov provisioner.Provisioner, info *reconcileInfo) actionResult {
 	info.log.V(VerbosityLevelTrace).Info("handleDataImageActions started")
+	if hasLiveISODataImage(info.host) {
+		// Deployment owns both images. Ordinary power management must never
+		// replace configuration or eject the boot ISO through CD-wide detach.
+		return nil
+	}
 	dataImage := &metal3api.DataImage{}
 	if err := r.Get(ctx, info.request.NamespacedName, dataImage); err != nil {
 		// DataImage does not exist or it may have been deleted
@@ -1833,6 +1890,9 @@ func (r *BareMetalHostReconciler) handleDataImageActions(ctx context.Context, pr
 		}
 		// Error reading the object - requeue the request.
 		return actionError{fmt.Errorf("could not load dataImage, %w", err)}
+	}
+	if _, owned := dataImage.Annotations[deploymentDataImageOwnerAnnotation]; owned {
+		return actionContinue{dataImageUpdateDelay}
 	}
 
 	// Update reconciliation timestamp for dataImage
@@ -2018,6 +2078,10 @@ func (r *BareMetalHostReconciler) detachDataImage(ctx context.Context, prov prov
 // the provisioning details. Then we monitor its power status.
 func (r *BareMetalHostReconciler) actionManageSteadyState(ctx context.Context, prov provisioner.Provisioner, info *reconcileInfo) actionResult {
 	info.log.V(VerbosityLevelTrace).Info("actionManageSteadyState started")
+	if hasLiveISODataImage(info.host) && !info.host.Spec.Online {
+		// Recovery failure must not prevent shutdown of an owned deployment.
+		return r.manageHostPower(ctx, prov, info)
+	}
 	provResult, err := prov.Adopt(
 		ctx,
 		provisioner.AdoptData{State: info.host.Status.Provisioning.State},

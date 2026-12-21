@@ -85,6 +85,31 @@ func TestProvision(t *testing.T) {
 			expectedDirty:        false,
 			expectedErrorMessage: "Image provisioning failed (url: oci://quay.io/example/image@sha256:abc123): image not found",
 		},
+
+		{
+			name: "durable live ISO deploy failure without retained error",
+			ironic: testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
+				ProvisionState: string(nodes.DeployFail),
+				UUID:           nodeUUID,
+				InstanceInfo: map[string]any{
+					"boot_iso":            "https://example.com/boot.iso",
+					mediaOwnershipVersion: float64(1),
+				},
+			}),
+			image: &metal3api.Image{URL: "https://example.com/boot.iso", DiskFormat: ptr.To("live-iso")},
+			expectedErrorMessage: "Live ISO deployment failed on Ironic node " + nodeUUID +
+				"; inspect its node history or conductor logs for details",
+		},
+		{
+			name: "legacy live ISO without retained error keeps retrying",
+			ironic: testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
+				ProvisionState: string(nodes.DeployFail),
+				UUID:           nodeUUID,
+				InstanceInfo:   map[string]any{"boot_iso": "https://example.com/boot.iso"},
+			}),
+			image:         &metal3api.Image{URL: "https://example.com/boot.iso", DiskFormat: ptr.To("live-iso")},
+			expectedDirty: true,
+		},
 		{
 			name: "cleanFail state",
 			ironic: testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
@@ -257,6 +282,37 @@ func TestProvision(t *testing.T) {
 
 			lastProvOp := tc.ironic.GetLastNodeStatesProvisionUpdateRequestFor(nodeUUID)
 			assert.Equal(t, tc.expectedProvisionState, lastProvOp.Target)
+		})
+	}
+}
+
+func TestProvisionLiveISOWithDataImage(t *testing.T) {
+	const nodeUUID = "33ce8659-7400-4c68-9535-d10766f07a58"
+	const dataImageURL = "https://example.com/cluster-config.iso"
+	for _, state := range []nodes.ProvisionState{nodes.Available, nodes.DeployFail} {
+		t.Run(string(state), func(t *testing.T) {
+			ironic := testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
+				UUID:            nodeUUID,
+				ProvisionState:  string(state),
+				InstanceInfo:    map[string]any{"boot_iso": "https://example.com/previous.iso"},
+				DeployInterface: "ramdisk",
+			})
+			ironic.Start()
+			defer ironic.Stop()
+			host := makeHost()
+			host.Status.Provisioning.ID = nodeUUID
+			prov, err := newProvisionerWithSettings(host, bmc.Credentials{}, func(string, string) {}, ironic.Endpoint(), clients.AuthConfig{Type: clients.NoAuth})
+			require.NoError(t, err)
+			_, err = prov.Provision(t.Context(), provisioner.ProvisionData{
+				Image:        metal3api.Image{URL: "https://example.com/live.iso", DiskFormat: ptr.To("live-iso")},
+				DataImageURL: dataImageURL,
+				HostConfig:   fixture.NewHostConfigData("", "", ""),
+				BootMode:     metal3api.DefaultBootMode,
+			}, false)
+			require.NoError(t, err)
+			request := ironic.GetLastNodeStatesProvisionUpdateRequestFor(nodeUUID)
+			assert.Equal(t, nodes.TargetActive, request.Target)
+			assert.Equal(t, dataImageURL, request.ConfigDrive)
 		})
 	}
 }
@@ -1871,6 +1927,50 @@ func TestBuildCleanStepsForUpdateFirmware(t *testing.T) {
 				settings := cleanSteps[0].Args["settings"]
 				assert.ElementsMatch(t, tc.expectedFirmwareUpdates, settings)
 			}
+		})
+	}
+}
+
+func TestRequiredConfigDriveIsExplicitAndClearedOnReprovision(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		liveISO  bool
+		source   string
+		previous bool
+		wantOp   nodes.UpdateOp
+	}{
+		{name: "ordinary live ISO does not opt in", liveISO: true},
+		{name: "configuration opts in", liveISO: true, source: "https://example.com/config.iso", wantOp: nodes.AddOp},
+		{name: "ordinary live ISO clears old requirement", liveISO: true, previous: true, wantOp: nodes.RemoveOp},
+		{name: "disk installation clears old requirement", previous: true, wantOp: nodes.RemoveOp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := makeHostLiveIso()
+			prov, err := newProvisionerWithSettings(host, bmc.Credentials{}, func(string, string) {}, "https://ironic.test", clients.AuthConfig{Type: clients.NoAuth})
+			require.NoError(t, err)
+			node := &nodes.Node{InstanceInfo: map[string]any{}}
+			if tc.previous {
+				node.InstanceInfo["ramdisk_configuration_required"] = true
+			}
+			image := *host.Spec.Image
+			if !tc.liveISO {
+				image = metal3api.Image{URL: "https://example.com/disk.img"}
+			}
+			patches := prov.getInstanceUpdateOpts(node, provisioner.ProvisionData{Image: image, DataImageURL: tc.source}).Updates
+			found := false
+			for _, raw := range patches {
+				update, ok := raw.(nodes.UpdateOperation)
+				require.True(t, ok)
+				if update.Path != "/instance_info/ramdisk_configuration_required" {
+					continue
+				}
+				found = true
+				require.Equal(t, tc.wantOp, update.Op)
+				if update.Op != nodes.RemoveOp {
+					require.Equal(t, true, update.Value)
+				}
+			}
+			require.Equal(t, tc.wantOp != "", found)
 		})
 	}
 }

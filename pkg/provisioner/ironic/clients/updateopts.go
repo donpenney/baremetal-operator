@@ -87,7 +87,7 @@ func sanitisedValue(data any) any {
 
 	for _, k := range value.MapKeys() {
 		safeDatumValue := value.MapIndex(k)
-		if strings.Contains(k.String(), "password") || strings.Contains(k.String(), "secret") {
+		if isSensitiveOption(k.String()) {
 			safeDatumValue = reflect.ValueOf("<redacted>")
 		}
 		safeValue.SetMapIndex(k, safeDatumValue)
@@ -97,7 +97,7 @@ func sanitisedValue(data any) any {
 }
 
 func isSensitiveOption(name string) bool {
-	return strings.Contains(name, "password") || strings.Contains(name, "secret")
+	return strings.Contains(name, "password") || strings.Contains(name, "secret") || strings.Contains(name, "configdrive")
 }
 
 func getUpdateOperation(name string, currentData map[string]any, desiredValue any, path string, log logr.Logger) *nodes.UpdateOperation {

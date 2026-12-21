@@ -1,6 +1,8 @@
 package clients
 
 import (
+	"github.com/go-logr/logr/funcr"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -477,4 +479,16 @@ func TestSanitisedValue(t *testing.T) {
 		"image_pull_secret": "<redacted>",
 	}
 	assert.Exactly(t, safe, sanitisedValue(unsafe))
+}
+
+func TestConfigurationURLIsNotLoggedDuringRecovery(t *testing.T) {
+	var output strings.Builder
+	logger := funcr.New(func(_, args string) { output.WriteString(args) }, funcr.Options{})
+	const source = "https://user:privateCredential@example.com/config.iso"
+	updater := UpdateOptsBuilder(logger)
+	updater.SetInstanceInfoOpts(UpdateOptsData{"configdrive": source}, &nodes.Node{})
+	require.NotContains(t, output.String(), "privateCredential")
+	require.Contains(t, output.String(), "redacted")
+	require.Len(t, updater.Updates, 1)
+	require.Equal(t, source, updater.Updates[0].(nodes.UpdateOperation).Value)
 }
