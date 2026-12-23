@@ -1266,7 +1266,8 @@ func (p *ironicProvisioner) Provision(ctx context.Context, data provisioner.Prov
 			// top of relational databases...
 			if ironicNode.LastError == "" {
 				p.log.Info("failed but error message not available")
-				return retryAfterDelay(0)
+				// A timed poll resets the controller's rate-limit backoff.
+				return retryAfterDelay(shortRetryDelay)
 			}
 			p.log.Info("found error", "msg", ironicNode.LastError)
 			checksum, _, _ := data.Image.GetChecksum()

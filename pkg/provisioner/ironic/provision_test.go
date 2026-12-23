@@ -69,6 +69,33 @@ func TestProvision(t *testing.T) {
 			expectedErrorMessage: "Image provisioning failed (url: http://test-image, checksum: abcd): no work today",
 		},
 		{
+			name: "deployFail state - same image awaiting error",
+			ironic: testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
+				ProvisionState: string(nodes.DeployFail),
+				UUID:           nodeUUID,
+				InstanceInfo: map[string]any{
+					"image_source":        testImage.URL,
+					"image_os_hash_algo":  string(testImage.ChecksumType),
+					"image_os_hash_value": testImage.Checksum,
+				},
+			}),
+			expectedRequestAfter: 3,
+			expectedDirty:        true,
+		},
+		{
+			name: "deployFail state - same live ISO awaiting error",
+			ironic: testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
+				ProvisionState: string(nodes.DeployFail),
+				UUID:           nodeUUID,
+				InstanceInfo:   map[string]any{"boot_iso": testImage.URL},
+			}),
+			image: &metal3api.Image{
+				URL: testImage.URL, DiskFormat: ptr.To("live-iso"),
+			},
+			expectedRequestAfter: 3,
+			expectedDirty:        true,
+		},
+		{
 			name: "deployFail state - same OCI image",
 			ironic: testserver.NewIronic(t).WithDefaultResponses().Node(nodes.Node{
 				ProvisionState: string(nodes.DeployFail),
