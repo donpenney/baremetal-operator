@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 
 	"github.com/go-logr/logr"
 	metal3api "github.com/metal3-io/baremetal-operator/apis/metal3.io/v1alpha1"
@@ -66,6 +68,48 @@ func (hcd *hostConfigData) getSecretDataWithFinalizer(ctx context.Context, name,
 	}
 
 	return string(data), nil
+}
+
+// ConfigDriveURL reads an explicit prebuilt image URL from the UserData Secret.
+// The image replaces the entire generated configdrive, not just its user_data.
+func (hcd *hostConfigData) ConfigDriveURL(ctx context.Context) (string, error) {
+	if hcd.host.Spec.UserData == nil {
+		return "", nil
+	}
+	ref := *hcd.host.Spec.UserData
+	if ref.Namespace == "" {
+		ref.Namespace = hcd.host.Namespace
+	}
+	if ref.Namespace != hcd.host.Namespace {
+		return "", fmt.Errorf("userData secret must be in same namespace as host %s/%s", hcd.host.Namespace, hcd.host.Name)
+	}
+	secret, err := hcd.secretManager.ObtainSecretWithFinalizer(ctx, types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}, false)
+	if err != nil {
+		return "", err
+	}
+	value, present := secret.Data["configDriveURL"]
+	if !present {
+		return "", nil
+	}
+	if !secret.DeletionTimestamp.IsZero() {
+		return "", fmt.Errorf("configuration image Secret is being deleted")
+	}
+	for _, key := range []string{"userData", "value"} {
+		if _, present := secret.Data[key]; present {
+			return "", fmt.Errorf("configDriveURL cannot be combined with %s", key)
+		}
+	}
+	if hcd.host.Spec.NetworkData != nil || hcd.host.Spec.MetaData != nil {
+		return "", fmt.Errorf("configDriveURL cannot be combined with explicit networkData or metaData")
+	}
+	input := string(value)
+	parsed, err := url.Parse(input)
+	if err != nil || strings.TrimSpace(input) != input ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.Fragment != "" {
+		// URLs can contain credentials. Do not include the input in errors.
+		return "", fmt.Errorf("configDriveURL must be an absolute HTTP or HTTPS URL without a fragment")
+	}
+	return input, nil
 }
 
 // UserData get Operating System configuration data.

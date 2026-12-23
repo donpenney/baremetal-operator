@@ -59,6 +59,9 @@ type Factory interface {
 
 // HostConfigData retrieves host configuration data.
 type HostConfigData interface {
+	// ConfigDriveURL returns a prebuilt configuration image instead of inline data.
+	ConfigDriveURL(ctx context.Context) (string, error)
+
 	// UserData is the interface for a function to retrieve user
 	// data for a host being provisioned.
 	UserData(ctx context.Context) (string, error)

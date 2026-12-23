@@ -21,7 +21,7 @@ func TestEmpty(t *testing.T) {
 		name       string
 		hostData   provisioner.HostConfigData
 		diskFormat string
-		expected   nodes.ConfigDrive
+		expected   any
 	}{
 		{
 			name:     "default",
@@ -113,6 +113,18 @@ func TestEmpty(t *testing.T) {
 			},
 		},
 		{
+			name:       "prebuilt configuration for live ISO",
+			hostData:   fixture.NewHostConfigDataWithURL("https://example.com/configuration.iso"),
+			diskFormat: "live-iso",
+			expected:   "https://example.com/configuration.iso",
+		},
+		{
+			name:       "prebuilt configuration for disk deployment",
+			hostData:   fixture.NewHostConfigDataWithURL("https://example.com/configuration.iso"),
+			diskFormat: "qcow2",
+			expected:   "https://example.com/configuration.iso",
+		},
+		{
 			name:       "live ISO",
 			hostData:   fixture.NewHostConfigData("", "", ""),
 			diskFormat: "live-iso",
@@ -153,8 +165,8 @@ func TestEmpty(t *testing.T) {
 				},
 			})
 
-			if len(tc.expected.MetaData) > 0 {
-				tc.expected.MetaData["uuid"] = string(prov.objectMeta.UID)
+			if expected, ok := tc.expected.(nodes.ConfigDrive); ok && len(expected.MetaData) > 0 {
+				expected.MetaData["uuid"] = string(prov.objectMeta.UID)
 			}
 
 			assert.Equal(t, tc.expected, result)

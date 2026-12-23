@@ -531,3 +531,81 @@ func TestProvisionWithHostConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigDriveURLInput(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		data      map[string][]byte
+		change    func(*metal3api.BareMetalHost)
+		want      string
+		wantError string
+	}{
+		{name: "HTTPS image", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso")}, want: "https://example.com/config.iso"},
+		{name: "HTTP image", data: map[string][]byte{"configDriveURL": []byte("http://example.com/config.iso")}, want: "http://example.com/config.iso"},
+		{name: "inline data keeps existing interpretation", data: map[string][]byte{"userData": []byte("https://example.com/not-an-image-reference")}},
+		{name: "legacy value keeps existing interpretation", data: map[string][]byte{"value": []byte("configuration text")}},
+		{name: "empty URL", data: map[string][]byte{"configDriveURL": {}}, wantError: "absolute HTTP or HTTPS"},
+		{name: "relative URL", data: map[string][]byte{"configDriveURL": []byte("config.iso")}, wantError: "absolute HTTP or HTTPS"},
+		{name: "unsupported scheme", data: map[string][]byte{"configDriveURL": []byte("file:///etc/config.iso")}, wantError: "absolute HTTP or HTTPS"},
+		{name: "fragment", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso#fragment")}, wantError: "absolute HTTP or HTTPS"},
+		{name: "malformed URL is redacted", data: map[string][]byte{"configDriveURL": []byte("https://user:private-password@[%")}, wantError: "absolute HTTP or HTTPS"},
+		{name: "inline conflict", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso"), "userData": []byte("inline")}, wantError: "cannot be combined with userData"},
+		{name: "legacy conflict", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso"), "value": []byte("inline")}, wantError: "cannot be combined with value"},
+		{name: "metadata conflict", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso")}, change: func(host *metal3api.BareMetalHost) { host.Spec.MetaData = &corev1.SecretReference{Name: "metadata"} }, wantError: "explicit networkData or metaData"},
+		{name: "network data conflict", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso")}, change: func(host *metal3api.BareMetalHost) { host.Spec.NetworkData = &corev1.SecretReference{Name: "network"} }, wantError: "explicit networkData or metaData"},
+		{name: "inspection network reference is allowed", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso")}, change: func(host *metal3api.BareMetalHost) { host.Spec.PreprovisioningNetworkDataName = "inspection-network" }, want: "https://example.com/config.iso"},
+		{name: "cross namespace is rejected", data: map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso")}, change: func(host *metal3api.BareMetalHost) { host.Spec.UserData.Namespace = "other" }, wantError: "same namespace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newHost("host", &metal3api.BareMetalHostSpec{UserData: &corev1.SecretReference{Name: "configuration"}})
+			if tc.change != nil {
+				tc.change(host)
+			}
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "configuration", Namespace: host.Namespace}, Data: tc.data}
+			c := fakeclient.NewClientBuilder().WithObjects(secret).Build()
+			log := ctrl.Log.WithName("configuration-test")
+			hcd := &hostConfigData{host: host, log: log, secretManager: secretutils.NewSecretManager(log, c, c)}
+			actual, err := hcd.ConfigDriveURL(t.Context())
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.NotContains(t, err.Error(), "private-password")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, actual)
+				if tc.want == "" {
+					inline, err := hcd.UserData(t.Context())
+					require.NoError(t, err)
+					assert.NotEmpty(t, inline)
+				}
+			}
+		})
+	}
+	t.Run("missing Secret fails", func(t *testing.T) {
+		host := newHost("host", &metal3api.BareMetalHostSpec{UserData: &corev1.SecretReference{Name: "missing"}})
+		c := fakeclient.NewClientBuilder().Build()
+		log := ctrl.Log.WithName("configuration-test")
+		hcd := &hostConfigData{host: host, log: log, secretManager: secretutils.NewSecretManager(log, c, c)}
+		_, err := hcd.ConfigDriveURL(t.Context())
+		require.Error(t, err)
+	})
+	t.Run("no UserData reference", func(t *testing.T) {
+		hcd := &hostConfigData{host: newHost("host", &metal3api.BareMetalHostSpec{})}
+		actual, err := hcd.ConfigDriveURL(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, actual)
+	})
+}
+
+func TestDeletingConfigDriveURLSecretBlocksProvisioning(t *testing.T) {
+	host := newHost("host", &metal3api.BareMetalHostSpec{UserData: &corev1.SecretReference{Name: "configuration"}})
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "configuration", Namespace: host.Namespace, Finalizers: []string{"test.example.com/protection"}},
+		Data:       map[string][]byte{"configDriveURL": []byte("https://example.com/config.iso")},
+	}
+	c := fakeclient.NewClientBuilder().WithObjects(secret).Build()
+	require.NoError(t, c.Delete(t.Context(), secret))
+	log := ctrl.Log.WithName("configuration-test")
+	hcd := &hostConfigData{host: host, log: log, secretManager: secretutils.NewSecretManager(log, c, c)}
+	_, err := hcd.ConfigDriveURL(t.Context())
+	require.ErrorContains(t, err, "being deleted")
+}

@@ -25,9 +25,10 @@ const (
 )
 
 type fixtureHostConfigData struct {
-	userData    string
-	networkData string
-	metaData    string
+	configDriveURL string
+	userData       string
+	networkData    string
+	metaData       string
 }
 
 // NewHostConfigData creates new host configuration data.
@@ -37,6 +38,15 @@ func NewHostConfigData(userData string, networkData string, metaData string) pro
 		networkData: networkData,
 		metaData:    metaData,
 	}
+}
+
+// NewHostConfigDataWithURL creates configuration data for a prebuilt image.
+func NewHostConfigDataWithURL(imageURL string) provisioner.HostConfigData {
+	return &fixtureHostConfigData{configDriveURL: imageURL}
+}
+
+func (cd *fixtureHostConfigData) ConfigDriveURL(_ context.Context) (string, error) {
+	return cd.configDriveURL, nil
 }
 
 func (cd *fixtureHostConfigData) UserData(_ context.Context) (string, error) {
